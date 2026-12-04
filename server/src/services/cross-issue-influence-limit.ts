@@ -43,6 +43,93 @@ function readRunSourceIssueId(contextSnapshot: unknown) {
   return null;
 }
 
+type RunSourceBindingInput = {
+  companyId: string;
+  runId: string;
+  agentId: string;
+  issueId: string;
+};
+
+function readRunSourceContext(contextSnapshot: unknown) {
+  if (contextSnapshot == null) return { context: {}, sourceIssueId: null };
+  if (typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) {
+    throw crossIssueInfluenceRunContextError();
+  }
+  const context = contextSnapshot as Record<string, unknown>;
+  const sourceIssueId = readRunSourceIssueId(context);
+  if ("issueId" in context || "taskId" in context) {
+    if (!sourceIssueId) throw crossIssueInfluenceRunContextError();
+  }
+  return { context, sourceIssueId };
+}
+
+async function readLockedRunForSourceBinding(
+  tx: any,
+  input: RunSourceBindingInput,
+) {
+  if (!isUuidLike(input.runId) || !isUuidLike(input.issueId)) {
+    throw crossIssueInfluenceRunContextError();
+  }
+
+  const run = await tx
+    .select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, input.runId),
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId),
+    ))
+    .for("update")
+    .then((rows: any[]) => rows[0] ?? null);
+  if (!run) throw crossIssueInfluenceRunContextError();
+  return { run, ...readRunSourceContext(run.contextSnapshot) };
+}
+
+/**
+ * Validate the authenticated run before checkout mutates the issue. The route
+ * calls this before checkout and bindRunSourceIssue after a successful
+ * checkout, so failed/409 checkouts cannot create attribution.
+ */
+export async function validateRunSourceBinding(
+  db: Db,
+  input: RunSourceBindingInput,
+) {
+  await db.transaction(async (tx) => {
+    await readLockedRunForSourceBinding(tx, input);
+  });
+}
+
+/** Bind only an empty timer-run source. The row lock makes the first
+ * successful checkout authoritative; later checkouts preserve that source. */
+export async function bindRunSourceIssue(db: Db, input: RunSourceBindingInput) {
+  return db.transaction(async (tx) => {
+    const { run, context, sourceIssueId } =
+      await readLockedRunForSourceBinding(tx, input);
+    if (sourceIssueId) return { bound: false, sourceIssueId };
+
+    const updated = await tx
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          ...context,
+          issueId: input.issueId,
+          source: "issue.checkout",
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(heartbeatRuns.id, run.id))
+      .returning({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .then((rows: any[]) => rows[0] ?? null);
+    if (!updated) throw crossIssueInfluenceRunContextError();
+    return { bound: true, sourceIssueId: input.issueId };
+  });
+}
+
 export function evaluateCrossIssueInfluenceLimit(input: {
   priorCount: number;
   now?: Date;

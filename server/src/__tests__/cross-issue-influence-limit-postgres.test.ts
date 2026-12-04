@@ -14,7 +14,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import {
   CROSS_ISSUE_INFLUENCE_ENFORCE_AT,
+  bindRunSourceIssue,
   observeCrossIssueInfluence,
+  validateRunSourceBinding,
 } from "../services/cross-issue-influence-limit.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -113,4 +115,98 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
     expect(recorded.filter((row) => row.action === "issue.cross_issue_influence_observed")).toHaveLength(20);
     expect(recorded.filter((row) => row.action === "issue.cross_issue_influence_cap_rejected")).toHaveLength(1);
   });
+
+  it("binds an empty timer run once and preserves the immutable original source", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const firstIssueId = randomUUID();
+    const secondIssueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Timer Coder",
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      contextSnapshot: {},
+    });
+
+    await validateRunSourceBinding(db, {
+      companyId,
+      runId,
+      agentId,
+      issueId: firstIssueId,
+    });
+    const results = await Promise.all([
+      bindRunSourceIssue(db, { companyId, runId, agentId, issueId: firstIssueId }),
+      bindRunSourceIssue(db, { companyId, runId, agentId, issueId: secondIssueId }),
+    ]);
+    const bound = results.filter((result) => result.bound);
+    expect(bound).toHaveLength(1);
+
+    const [run] = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId));
+    const sourceIssueId = (run.contextSnapshot as { issueId: string }).issueId;
+    expect([firstIssueId, secondIssueId]).toContain(sourceIssueId);
+    expect(results.every((result) => result.sourceIssueId === sourceIssueId)).toBe(
+      true,
+    );
+  });
+
+  it.each(["foreign agent", "foreign company", "malformed source"] as const)(
+    "fails closed for %s before checkout binding",
+    async (label) => {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Paperclip",
+        issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Timer Coder",
+        role: "engineer",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        status: "running",
+        contextSnapshot: label === "malformed source" ? { issueId: 42 } : {},
+      });
+      const input = {
+        companyId: label === "foreign company" ? randomUUID() : companyId,
+        runId,
+        agentId: label === "foreign agent" ? randomUUID() : agentId,
+        issueId: randomUUID(),
+      };
+      await expect(validateRunSourceBinding(db, input)).rejects.toMatchObject({
+        status: 403,
+        details: { code: "cross_issue_influence_run_context_required" },
+      });
+    },
+  );
 });

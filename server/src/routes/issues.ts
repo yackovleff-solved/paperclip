@@ -329,10 +329,12 @@ import {
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
 import {
+  bindRunSourceIssue,
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
   observeCrossIssueInfluence,
   type CrossIssueInfluenceKind,
+  validateRunSourceBinding,
 } from "../services/cross-issue-influence-limit.js";
 import {
   getNativeSessionSteeringState,
@@ -15116,6 +15118,14 @@ export function issueRoutes(
 
       const checkoutRunId = requireAgentRunId(req, res);
       if (req.actor.type === "agent" && !checkoutRunId) return;
+      if (req.actor.type === "agent") {
+        await validateRunSourceBinding(db, {
+          companyId: issue.companyId,
+          runId: checkoutRunId!,
+          agentId: req.actor.agentId!,
+          issueId: issue.id,
+        });
+      }
 
       // Reopen the closed isolated workspace only after the run-id gate passes. A
       // rejected checkout must not rebuild and republish the workspace as active.
@@ -15168,6 +15178,14 @@ export function issueRoutes(
           return;
         }
         throw error;
+      }
+      if (req.actor.type === "agent") {
+        await bindRunSourceIssue(db, {
+          companyId: issue.companyId,
+          runId: checkoutRunId!,
+          agentId: req.actor.agentId!,
+          issueId: issue.id,
+        });
       }
       const actor = getActorInfo(req);
       if (updated?.harnessKind === "skill_test") {
