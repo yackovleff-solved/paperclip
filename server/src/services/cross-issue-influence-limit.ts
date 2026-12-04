@@ -58,7 +58,11 @@ function readRunSourceContext(contextSnapshot: unknown) {
   const context = contextSnapshot as Record<string, unknown>;
   const sourceIssueId = readRunSourceIssueId(context);
   if ("issueId" in context || "taskId" in context) {
-    if (!sourceIssueId) throw crossIssueInfluenceRunContextError();
+    const hasEmptyInitialSource =
+      (context.issueId == null || context.issueId === "") &&
+      (context.taskId == null || context.taskId === "");
+    if (!sourceIssueId && !hasEmptyInitialSource)
+      throw crossIssueInfluenceRunContextError();
   }
   return { context, sourceIssueId };
 }

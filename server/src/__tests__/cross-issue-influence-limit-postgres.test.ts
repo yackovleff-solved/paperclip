@@ -142,7 +142,7 @@ describeEmbeddedPostgres("cross-issue influence limit PostgreSQL serialization",
       companyId,
       agentId,
       status: "running",
-      contextSnapshot: {},
+      contextSnapshot: { issueId: null, taskId: null, wakeReason: "timer" },
     });
 
     await validateRunSourceBinding(db, {
