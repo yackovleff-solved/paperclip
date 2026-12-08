@@ -81,9 +81,12 @@ effort evidence.
 
 All mutating commands are dry runs unless `--yes` is passed. Env:
 `PAPERCLIP_API_URL`, `PAPERCLIP_BOARD_TOKEN` (instance admin, for
-install/override/delete; never printed), optional `PAPERCLIP_HOME`
-(default `~/.paperclip`, must be the **service's** home: `/home/egor/.paperclip`)
-and `--host-root` (default `$(npm root -g)/paperclipai`).
+install/override/delete; never printed). `--paperclip-home` / `--host-root`
+(or `PAPERCLIP_HOME` / `PAPERCLIP_HOST_ROOT`) default to what the systemd unit
+`solved-paperclip.service` runs (`--service <unit>` to change, `--service none`
+to skip): its `HOME`/`PAPERCLIP_HOME` and the package behind its `ExecStart`.
+Agents run with another HOME and node, so do not rely on `~` or `npm root -g`.
+The plan prints both resolved paths first.
 
 | Command | Effect |
 |---|---|

@@ -65,7 +65,35 @@ function parseArgs(argv) {
   return { command, flags };
 }
 
-function defaultHostRoot() {
+/** Package root and PAPERCLIP_HOME of the systemd unit that runs the server, if any. */
+function serviceDefaults(unit) {
+  try {
+    const out = execFileSync("systemctl", ["show", unit, "-p", "ExecStart", "-p", "Environment"], {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const bin = out.match(/ExecStart=\{ path=(\S+)/)?.[1];
+    const envLine = out.match(/^Environment=(.*)$/m)?.[1] ?? "";
+    const envVar = (name) => envLine.match(new RegExp(`(?:^| )${name}=(\\S+)`))?.[1];
+    let hostRoot = null;
+    if (bin && fs.existsSync(bin)) {
+      let dir = path.dirname(fs.realpathSync(bin));
+      while (dir !== path.dirname(dir)) {
+        if (readJsonOrNull(path.join(dir, "package.json"))?.name === "paperclipai") {
+          hostRoot = dir;
+          break;
+        }
+        dir = path.dirname(dir);
+      }
+    }
+    const home = envVar("PAPERCLIP_HOME") ?? (envVar("HOME") ? path.join(envVar("HOME"), ".paperclip") : null);
+    return { hostRoot, paperclipHome: home };
+  } catch {
+    return { hostRoot: null, paperclipHome: null };
+  }
+}
+
+function npmGlobalRoot() {
   try {
     const root = execFileSync("npm", ["root", "-g"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (root) return path.join(root, "paperclipai");
@@ -76,10 +104,15 @@ function defaultHostRoot() {
 }
 
 function resolveContext(flags) {
+  // Flag > env > the systemd unit running the server > this user's defaults.
+  // Agents run with a different HOME and node than the service, so the unit
+  // is the reliable source on the host.
+  const needService = !(flags["paperclip-home"] ?? process.env.PAPERCLIP_HOME) || !(flags["host-root"] ?? process.env.PAPERCLIP_HOST_ROOT);
+  const service = needService && flags.service !== "none" ? serviceDefaults(String(flags.service ?? "solved-paperclip.service")) : {};
   const paperclipHome = path.resolve(
-    String(flags["paperclip-home"] ?? process.env.PAPERCLIP_HOME ?? path.join(os.homedir(), ".paperclip")),
+    String(flags["paperclip-home"] ?? process.env.PAPERCLIP_HOME ?? service.paperclipHome ?? path.join(os.homedir(), ".paperclip")),
   );
-  const hostRoot = path.resolve(String(flags["host-root"] ?? process.env.PAPERCLIP_HOST_ROOT ?? defaultHostRoot()));
+  const hostRoot = path.resolve(String(flags["host-root"] ?? process.env.PAPERCLIP_HOST_ROOT ?? service.hostRoot ?? npmGlobalRoot()));
   const apiUrl = String(flags["api-url"] ?? process.env.PAPERCLIP_API_URL ?? "").replace(/\/+$/, "");
   const overridesDir = path.join(paperclipHome, "solved-adapter-overrides", ADAPTER_TYPE);
   return {
@@ -410,7 +443,7 @@ async function preChecks(ctx, { artifact, requireApi }) {
 
   header("host");
   const versions = hostVersions(ctx);
-  checks.info(`host root ${ctx.hostRoot}`);
+  checks.info(`host root ${ctx.hostRoot}; PAPERCLIP_HOME ${ctx.paperclipHome}`);
   for (const [label, version] of [
     ["paperclipai", versions.paperclipai],
     [KIMI_PACKAGE, versions.kimi],
@@ -461,7 +494,9 @@ async function preChecks(ctx, { artifact, requireApi }) {
           checks.fail(`import smoke returned ${JSON.stringify(smoke)}`);
         }
       } catch (err) {
-        checks.fail(`import smoke failed: ${String(err.stderr || err.message).trim().split("\n").slice(-3).join(" | ")}`);
+        const text = String(err.stderr || err.message);
+        const reason = text.split("\n").find((l) => /Error/.test(l)) ?? text.trim().split("\n")[0];
+        checks.fail(`import smoke failed: ${reason.trim()}`);
       }
     }
   }
@@ -485,6 +520,8 @@ async function preChecks(ctx, { artifact, requireApi }) {
       if (res.ok) {
         result.adapterInfo = res.json;
         checks.ok(`GET /api/adapters/${ADAPTER_TYPE}: ${describeAdapter(res.json)}`);
+      } else if (res.status === 403 && !ctx.adminToken && !requireApi) {
+        checks.info(`GET /api/adapters/${ADAPTER_TYPE} -> 403: the adapter routes need an instance admin (PAPERCLIP_BOARD_TOKEN); live check skipped in the dry run`);
       } else {
         checks.fail(`GET /api/adapters/${ADAPTER_TYPE} -> HTTP ${res.status}`);
       }
