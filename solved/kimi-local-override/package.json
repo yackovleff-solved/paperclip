@@ -1,0 +1,26 @@
+{
+  "name": "@solved/paperclip-adapter-kimi-local-override",
+  "version": "2026.1012.0-solved.1",
+  "private": true,
+  "description": "External override of the builtin kimi_local adapter: the release adapter plus the per-wake thinking-effort selector.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "paperclipOverride": {
+    "adapterType": "kimi_local",
+    "baseRelease": "2026.1012.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@paperclipai/adapter-kimi-local": "workspace:*",
+    "@paperclipai/adapter-utils": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  }
+}
