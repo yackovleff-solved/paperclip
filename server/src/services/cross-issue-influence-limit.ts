@@ -1,9 +1,15 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import {
+  CHECKOUT_SOURCE_KEY_SQL,
+  RUN_CHECKOUT_SOURCE_KEY,
+  RUN_CHECKOUT_SOURCE_VIA,
+  readRunCheckoutSourceIssueId,
+} from "./run-checkout-source.js";
 
 export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
@@ -43,95 +49,99 @@ function readRunSourceIssueId(contextSnapshot: unknown) {
   return null;
 }
 
-type RunSourceBindingInput = {
+type RunCheckoutSourceInput = {
   companyId: string;
   runId: string;
   agentId: string;
   issueId: string;
 };
 
-function readRunSourceContext(contextSnapshot: unknown) {
-  if (contextSnapshot == null) return { context: {}, sourceIssueId: null };
-  if (typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) {
-    throw crossIssueInfluenceRunContextError();
-  }
-  const context = contextSnapshot as Record<string, unknown>;
-  const sourceIssueId = readRunSourceIssueId(context);
-  if ("issueId" in context || "taskId" in context) {
-    const hasEmptyInitialSource =
-      (context.issueId == null || context.issueId === "") &&
-      (context.taskId == null || context.taskId === "");
-    if (!sourceIssueId && !hasEmptyInitialSource)
-      throw crossIssueInfluenceRunContextError();
-  }
-  return { context, sourceIssueId };
-}
-
-async function readLockedRunForSourceBinding(
-  tx: any,
-  input: RunSourceBindingInput,
-) {
-  if (!isUuidLike(input.runId) || !isUuidLike(input.issueId)) {
-    throw crossIssueInfluenceRunContextError();
-  }
-
-  const run = await tx
-    .select({
-      id: heartbeatRuns.id,
-      companyId: heartbeatRuns.companyId,
-      agentId: heartbeatRuns.agentId,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
-    })
-    .from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.id, input.runId),
-      eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.agentId, input.agentId),
-    ))
-    .for("update")
-    .then((rows: any[]) => rows[0] ?? null);
-  if (!run) throw crossIssueInfluenceRunContextError();
-  return { run, ...readRunSourceContext(run.contextSnapshot) };
-}
+export type RunCheckoutSourceBinding =
+  | { bound: true; sourceIssueId: string }
+  | { bound: false; reason: "invalid_run" | "primary_source" | "already_bound"; sourceIssueId: string | null };
 
 /**
- * Validate the authenticated run before checkout mutates the issue. The route
- * calls this before checkout and bindRunSourceIssue after a successful
- * checkout, so failed/409 checkouts cannot create attribution.
+ * After a successful checkout, record the checked-out issue as the task source
+ * of a run that started without one (timer heartbeat). Called only after the
+ * checkout committed, so failed/409 checkouts never create attribution.
+ *
+ * The binding lives in its own namespaced key (RUN_CHECKOUT_SOURCE_KEY):
+ * `issueId`, `taskId` and `source` keep their wake meaning for dispatch,
+ * coalescing, runtime-service authz and chat routing. Only
+ * observeCrossIssueInfluence reads the binding, as a fallback.
+ *
+ * Fails closed by not binding: a malformed/foreign/missing run, or a run that
+ * is not `running` (a finished run id replayed in the header), stays unbound,
+ * so its later cross-issue writes are refused by the limiter. The jsonb merge
+ * is conditional on the key being absent, so the first successful checkout
+ * wins atomically and later or concurrent checkouts cannot reset it.
  */
-export async function validateRunSourceBinding(
+export async function bindRunCheckoutSource(
   db: Db,
-  input: RunSourceBindingInput,
-) {
-  await db.transaction(async (tx) => {
-    await readLockedRunForSourceBinding(tx, input);
-  });
-}
+  input: RunCheckoutSourceInput & { now?: Date },
+): Promise<RunCheckoutSourceBinding> {
+  if (!isUuidLike(input.runId) || !isUuidLike(input.issueId)) {
+    return { bound: false, reason: "invalid_run", sourceIssueId: null };
+  }
+  const runScope = and(
+    eq(heartbeatRuns.id, input.runId),
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+  );
+  const run = await db
+    .select({ status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns)
+    .where(runScope)
+    .then((rows) => rows[0] ?? null);
+  const context = run?.contextSnapshot as unknown;
+  if (
+    !run ||
+    run.status !== "running" ||
+    (context != null && (typeof context !== "object" || Array.isArray(context)))
+  ) {
+    return { bound: false, reason: "invalid_run", sourceIssueId: null };
+  }
+  const record = (context ?? {}) as Record<string, unknown>;
+  // A present but non-string issueId/taskId is a malformed source, not an
+  // empty one: never bind over it.
+  if ([record.issueId, record.taskId].some((value) => value != null && value !== "" && typeof value !== "string")) {
+    return { bound: false, reason: "invalid_run", sourceIssueId: null };
+  }
+  // Task-scoped runs keep their wake source untouched.
+  const primarySourceIssueId = readRunSourceIssueId(record);
+  if (primarySourceIssueId) {
+    return { bound: false, reason: "primary_source", sourceIssueId: primarySourceIssueId };
+  }
 
-/** Bind only an empty timer-run source. The row lock makes the first
- * successful checkout authoritative; later checkouts preserve that source. */
-export async function bindRunSourceIssue(db: Db, input: RunSourceBindingInput) {
-  return db.transaction(async (tx) => {
-    const { run, context, sourceIssueId } =
-      await readLockedRunForSourceBinding(tx, input);
-    if (sourceIssueId) return { bound: false, sourceIssueId };
+  const binding = {
+    issueId: input.issueId,
+    at: (input.now ?? new Date()).toISOString(),
+    via: RUN_CHECKOUT_SOURCE_VIA,
+  };
+  const updated = await db
+    .update(heartbeatRuns)
+    .set({
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [RUN_CHECKOUT_SOURCE_KEY]: binding })}::jsonb`,
+      updatedAt: new Date(),
+    })
+    .where(and(
+      runScope,
+      eq(heartbeatRuns.status, "running"),
+      sql`(${heartbeatRuns.contextSnapshot} -> ${CHECKOUT_SOURCE_KEY_SQL}) is null`,
+    ))
+    .returning({ id: heartbeatRuns.id })
+    .then((rows) => rows[0] ?? null);
+  if (updated) return { bound: true, sourceIssueId: input.issueId };
 
-    const updated = await tx
-      .update(heartbeatRuns)
-      .set({
-        contextSnapshot: {
-          ...context,
-          issueId: input.issueId,
-          source: "issue.checkout",
-        },
-        updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, run.id))
-      .returning({ contextSnapshot: heartbeatRuns.contextSnapshot })
-      .then((rows: any[]) => rows[0] ?? null);
-    if (!updated) throw crossIssueInfluenceRunContextError();
-    return { bound: true, sourceIssueId: input.issueId };
-  });
+  const current = await db
+    .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns)
+    .where(runScope)
+    .then((rows) => rows[0] ?? null);
+  const existing = readRunCheckoutSourceIssueId(current?.contextSnapshot);
+  return existing
+    ? { bound: false, reason: "already_bound", sourceIssueId: existing }
+    : { bound: false, reason: "invalid_run", sourceIssueId: null };
 }
 
 export function evaluateCrossIssueInfluenceLimit(input: {
@@ -200,7 +210,11 @@ export async function observeCrossIssueInfluence(
       throw crossIssueInfluenceRunContextError();
     }
 
-    const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
+    // A timer run that started without a task is attributed to the issue it
+    // checked out. The checkout binding is only a fallback: a primary wake
+    // source always wins and is never rewritten.
+    const sourceIssueId =
+      readRunSourceIssueId(run.contextSnapshot) ?? readRunCheckoutSourceIssueId(run.contextSnapshot);
     if (!sourceIssueId) throw crossIssueInfluenceRunContextError();
     if (
       sourceIssueId === input.targetIssueId ||
