@@ -28,6 +28,10 @@ import {
   terminalizeLegacyExecution,
 } from "./legacy-execution-recovery.js";
 import {
+  RUN_CHECKOUT_SOURCE_KEY,
+  runContextSnapshotPreservingCheckoutSource,
+} from "./run-checkout-source.js";
+import {
   adapterExecutionControls,
   captureAdapterStopOwnership,
   createAdapterExecutionControl,
@@ -7273,6 +7277,13 @@ export function mergeCoalescedContextSnapshot(
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
   delete merged[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
+  // Same for the checkout attribution binding: only the checkout route mints
+  // it on the running row; an incoming wake can neither set nor drop it.
+  if (existing[RUN_CHECKOUT_SOURCE_KEY] !== undefined) {
+    merged[RUN_CHECKOUT_SOURCE_KEY] = existing[RUN_CHECKOUT_SOURCE_KEY];
+  } else {
+    delete merged[RUN_CHECKOUT_SOURCE_KEY];
+  }
   const mergedAttachmentOmissions = mergeExternalAttachmentOmissions(
     existing,
     incoming,
@@ -22111,7 +22122,7 @@ export function heartbeatService(
         await db
           .update(heartbeatRuns)
           .set({
-            contextSnapshot: context,
+            contextSnapshot: runContextSnapshotPreservingCheckoutSource(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id));
@@ -22453,7 +22464,7 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: runContextSnapshotPreservingCheckoutSource(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -22745,7 +22756,7 @@ export function heartbeatService(
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
+            contextSnapshot: runContextSnapshotPreservingCheckoutSource(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))
@@ -22967,7 +22978,7 @@ export function heartbeatService(
           await db
             .update(heartbeatRuns)
             .set({
-              contextSnapshot: context,
+              contextSnapshot: runContextSnapshotPreservingCheckoutSource(context),
               updatedAt: new Date(),
             })
             .where(eq(heartbeatRuns.id, run.id));
@@ -24688,7 +24699,7 @@ export function heartbeatService(
           await db
             .update(heartbeatRuns)
             .set({
-              contextSnapshot: context,
+              contextSnapshot: runContextSnapshotPreservingCheckoutSource(context),
               updatedAt: new Date(),
             })
             .where(eq(heartbeatRuns.id, run.id));
@@ -28191,7 +28202,7 @@ export function heartbeatService(
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: mergedContextSnapshot,
+          contextSnapshot: runContextSnapshotPreservingCheckoutSource(mergedContextSnapshot),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))

@@ -254,11 +254,14 @@ export function describeIssueWriteDenial(
         description:
           `Every agent comment and task update is attributed to a heartbeat run so the ` +
           `cross-issue cap can be counted and the audit trail can name who acted for whom. ` +
-          `This request arrived without a valid run, so it could not be contained.`,
-        whoCanAct: `${actor}, once the request carries its own run id.`,
+          `This request arrived without a valid, running heartbeat run of this agent, or the ` +
+          `run has no task source yet (a timer run that has not checked out an issue), so it ` +
+          `could not be contained.`,
+        whoCanAct: `${actor}, once the request carries its own run id and that run has a task source.`,
         sanctionedPath:
           `Send the \`X-Paperclip-Run-Id\` header with your current run (\`$PAPERCLIP_RUN_ID\`) ` +
-          `and retry.`,
+          `and retry. If the run started without a task, first check out your assigned issue ` +
+          `(\`POST /api/issues/{id}/checkout\`) with the same header; the run is then attributed to it.`,
 
       };
 

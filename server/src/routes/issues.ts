@@ -329,12 +329,11 @@ import {
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
 import {
-  bindRunSourceIssue,
+  bindRunCheckoutSource,
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
   observeCrossIssueInfluence,
   type CrossIssueInfluenceKind,
-  validateRunSourceBinding,
 } from "../services/cross-issue-influence-limit.js";
 import {
   getNativeSessionSteeringState,
@@ -15118,14 +15117,6 @@ export function issueRoutes(
 
       const checkoutRunId = requireAgentRunId(req, res);
       if (req.actor.type === "agent" && !checkoutRunId) return;
-      if (req.actor.type === "agent") {
-        await validateRunSourceBinding(db, {
-          companyId: issue.companyId,
-          runId: checkoutRunId!,
-          agentId: req.actor.agentId!,
-          issueId: issue.id,
-        });
-      }
 
       // Reopen the closed isolated workspace only after the run-id gate passes. A
       // rejected checkout must not rebuild and republish the workspace as active.
@@ -15179,13 +15170,34 @@ export function issueRoutes(
         }
         throw error;
       }
-      if (req.actor.type === "agent") {
-        await bindRunSourceIssue(db, {
-          companyId: issue.companyId,
-          runId: checkoutRunId!,
-          agentId: req.actor.agentId!,
-          issueId: issue.id,
-        });
+      if (
+        req.actor.type === "agent" &&
+        updated?.checkoutRunId === checkoutRunId &&
+        updated?.assigneeAgentId === req.actor.agentId
+      ) {
+        // Bind only what the checkout persisted for this run (never the
+        // client path id alone). The checkout has committed; a failed bind must not turn it into a
+        // 403. Without a binding the next cross-issue write fails closed in
+        // observeCrossIssueInfluence, so attribution is never guessed.
+        try {
+          const binding = await bindRunCheckoutSource(db, {
+            companyId: issue.companyId,
+            runId: checkoutRunId!,
+            agentId: req.actor.agentId!,
+            issueId: issue.id,
+          });
+          if (!binding.bound && binding.reason === "invalid_run") {
+            logger.warn(
+              { runId: checkoutRunId, issueId: issue.id, agentId: req.actor.agentId },
+              "checkout run is not a running run of this agent; source not bound",
+            );
+          }
+        } catch (error) {
+          logger.warn(
+            { err: error, runId: checkoutRunId, issueId: issue.id, agentId: req.actor.agentId },
+            "checkout source binding failed; later run-attributed writes will fail closed",
+          );
+        }
       }
       const actor = getActorInfo(req);
       if (updated?.harnessKind === "skill_test") {
