@@ -510,6 +510,88 @@ describePostgres("agent action audit routes", () => {
     expect(logged).toHaveLength(0);
   });
 
+  describe("agent principal with audit:view_agent_actions (SOL-21982)", () => {
+    const agentActor = (agentId: string, companyId: string): Express.Request["actor"] => ({
+      type: "agent", agentId, companyId, runId: null, source: "agent_jwt",
+    });
+    const filteredQuery = "actorScope=all&action=issue.updated"
+      + "&from=2026-07-17T00%3A00%3A00.000Z&to=2026-07-18T00%3A00%3A00.000Z";
+
+    async function addAgentMember(companyId: string, agentId: string) {
+      await db.insert(companyMemberships).values({
+        companyId, principalType: "agent", principalId: agentId, status: "active", membershipRole: "member",
+      });
+    }
+
+    async function grantAgent(companyId: string, agentId: string) {
+      await db.insert(principalPermissionGrants).values({
+        companyId, principalType: "agent", principalId: agentId, permissionKey: "audit:view_agent_actions", scope: null, grantedByUserId: null,
+      });
+    }
+
+    it("denies attribution filters to an agent without the grant and keeps the basic tier", async () => {
+      const { company, agent } = await seed();
+      await addAgentMember(company.id, agent.id);
+      const app = await createApp(db, agentActor(agent.id, company.id));
+
+      const filtered = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?${filteredQuery}`);
+      expect(filtered.status).toBe(403);
+      expect(filtered.body.error).toContain("audit:view_agent_actions");
+
+      const basic = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?actorScope=all`);
+      expect(basic.status, JSON.stringify(basic.body)).toBe(200);
+      expect(basic.body.accessTier).toBe("basic");
+      expect(basic.body.items.every((item: { agentId: string | null }) => item.agentId === null)).toBe(true);
+    });
+
+    it("gives a granted agent the full tier with filters", async () => {
+      const { company, agent, otherAgent } = await seed();
+      await addAgentMember(company.id, agent.id);
+      await grantAgent(company.id, agent.id);
+      const app = await createApp(db, agentActor(agent.id, company.id));
+
+      const response = await request(app).get(`/api/companies/${company.id}/audit/agent-actions?${filteredQuery}`);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.accessTier).toBe("full");
+      expect(response.body.items).toHaveLength(1);
+      expect(response.body.items[0]).toMatchObject({
+        action: "issue.updated",
+        agentId: otherAgent.id,
+        responsibleUserId: "other-user",
+      });
+    });
+
+    it("keeps the default agents scope and CSV export board-only for a granted agent", async () => {
+      const { company, agent } = await seed();
+      await addAgentMember(company.id, agent.id);
+      await grantAgent(company.id, agent.id);
+      const app = await createApp(db, agentActor(agent.id, company.id));
+
+      const defaultScope = await request(app).get(`/api/companies/${company.id}/audit/agent-actions`);
+      expect(defaultScope.status).toBe(403);
+      const csv = await request(app).get(`/api/companies/${company.id}/audit/agent-actions.csv`);
+      expect(csv.status).toBe(403);
+      const logged = (await db.select().from(activityLog)).filter((row) => row.action === "audit.exported");
+      expect(logged).toHaveLength(0);
+    });
+
+    it("denies an agent granted in another company", async () => {
+      const { company } = await seed();
+      const other = await seed();
+      await addAgentMember(other.company.id, other.agent.id);
+      await grantAgent(other.company.id, other.agent.id);
+
+      const crossCompany = await request(await createApp(db, agentActor(other.agent.id, other.company.id)))
+        .get(`/api/companies/${company.id}/audit/agent-actions?${filteredQuery}`);
+      expect(crossCompany.status).toBe(403);
+
+      // A forged actor claiming the target company still has no grant there.
+      const forged = await request(await createApp(db, agentActor(other.agent.id, company.id)))
+        .get(`/api/companies/${company.id}/audit/agent-actions?${filteredQuery}`);
+      expect(forged.status).toBe(403);
+    });
+  });
+
   it("allows a signed-in board user with the explicit permission", async () => {
     const { company } = await seed();
     await db.insert(companyMemberships).values({

@@ -124,7 +124,13 @@ export function activityRoutes(db: Db) {
   const issueSvc = issueService(db);
   const agentAudit = agentActionAuditService(db);
 
+  // Read-side check only (the all-actors list route). Write/export paths go
+  // through assertAgentAuditPermission, which stays board-only.
   async function hasAgentAuditPermission(req: import("express").Request, companyId: string) {
+    if (req.actor.type === "agent") {
+      if (!req.actor.agentId || req.actor.companyId !== companyId) return false;
+      return access.hasPermission(companyId, "agent", req.actor.agentId, "audit:view_agent_actions");
+    }
     if (req.actor.type !== "board") return false;
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
     return Boolean(
