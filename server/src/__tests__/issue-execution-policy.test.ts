@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  applyIssueExecutionPolicyTransition,
+  normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
+  REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV,
+} from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
@@ -1869,6 +1874,20 @@ describe("issue execution policy transitions", () => {
 describe("review round circuit breaker", () => {
   const policy = reviewOnlyPolicy();
   const reviewStageId = policy.stages[0].id;
+  let originalReviewEscalationExclusions: string | undefined;
+
+  beforeEach(() => {
+    originalReviewEscalationExclusions = process.env[REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV];
+    delete process.env[REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV];
+  });
+
+  afterEach(() => {
+    if (originalReviewEscalationExclusions === undefined) {
+      delete process.env[REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV];
+    } else {
+      process.env[REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV] = originalReviewEscalationExclusions;
+    }
+  });
 
   function reviewPendingIssue(overrides: Record<string, unknown> = {}, stateOverrides: Record<string, unknown> = {}) {
     return {
@@ -1966,6 +1985,32 @@ describe("review round circuit breaker", () => {
       status: "pending",
       currentStageId: reviewStageId,
       currentParticipant: { type: "user", userId: boardUserId },
+      changesRequestedCount: 3,
+    });
+  });
+
+  it("hands a third changes-requested round back when the escalation user is excluded", () => {
+    process.env[REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV] = `other-user, ${boardUserId}`;
+
+    const result = applyIssueExecutionPolicyTransition({
+      issue: reviewPendingIssue(
+        { responsibleUserId: null, createdByUserId: boardUserId },
+        { changesRequestedCount: 2 },
+      ),
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Round three feedback — return to the implementer",
+    });
+
+    expect(result.decision).toMatchObject({ outcome: "changes_requested" });
+    expect(result.patch.status).toBe("in_progress");
+    expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(result.patch.assigneeUserId).toBeNull();
+    expect(result.patch.executionState).toMatchObject({
+      status: "changes_requested",
+      currentStageId: reviewStageId,
       changesRequestedCount: 3,
     });
   });

@@ -67,6 +67,7 @@ type TransitionResult = {
  * override via `maxReviewRounds`; human decisions always reset the counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
+export const REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV = "PAPERCLIP_REVIEW_ESCALATION_EXCLUDE_USER_IDS";
 
 const COMPLETED_STATUS: IssueExecutionState["status"] = "completed";
 const PENDING_STATUS: IssueExecutionState["status"] = "pending";
@@ -455,10 +456,17 @@ function resolveMaxReviewRounds(policy: IssueExecutionPolicy | null): number {
  */
 function reviewEscalationUserId(issue: IssueLike): string | null {
   const responsible = issue.responsibleUserId?.trim();
-  if (responsible) return responsible;
   const creator = issue.createdByUserId?.trim();
-  if (creator) return creator;
-  return null;
+  const escalationUserId = responsible || creator || null;
+  if (!escalationUserId) return null;
+
+  const excludedUserIds = new Set(
+    (process.env[REVIEW_ESCALATION_EXCLUDE_USER_IDS_ENV] ?? "")
+      .split(/[,\s]+/)
+      .map((userId) => userId.trim())
+      .filter(Boolean),
+  );
+  return excludedUserIds.has(escalationUserId) ? null : escalationUserId;
 }
 
 function findStageById(policy: IssueExecutionPolicy, stageId: string | null | undefined) {
