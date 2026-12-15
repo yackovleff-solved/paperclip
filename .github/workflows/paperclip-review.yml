@@ -1,0 +1,48 @@
+name: paperclip-review
+
+# SOL-22379: the Paperclip verdict as the required check `paperclip-review`
+# (ruleset "PR + required checks", source GitHub Actions 15368). Passes only on
+# an independent Paperclip `APPROVE @<head>` (review-routing §4a, same rule as
+# `tb merge`). Docs: solved-org toolbelt/README.md §7.
+#
+# Same file in every gated repo (solved-org toolbelt/review-gate.yaml). Safety:
+# - pull_request_target and repository_dispatch run THIS file from the default
+#   branch, so a PR cannot edit the job to pass;
+# - no checkout: PR code never runs; the evaluator is the egors host clone of
+#   solved-org main (~/review-gate/solved-org), the Paperclip key stays on the host;
+# - runs only on the dedicated `solved-review-gate` runners on egors (one per repo,
+#   no default labels, so no other job lands there; never the owner's Macs).
+# The job writes the check on the PR head via the Checks API; its own job check
+# (`gate`) is not the gate. repository_dispatch comes from the egors poller when a
+# reviewer posts APPROVE/CHANGES in Paperclip, or from `tb merge`.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  repository_dispatch:
+    types: [paperclip-review]
+
+permissions:
+  # actions: read — `gh pr view --json statusCheckRollup` resolves each check's
+  # workflowRun; without it the job errors on any PR with Actions checks (fail closed).
+  actions: read
+  checks: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: paperclip-review-${{ github.event.pull_request.number || github.event.client_payload.pr }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: [solved-review-gate]
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate the Paperclip verdict and write the check on the head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || github.event.client_payload.pr }}
+        run: |
+          case "$PR" in ''|*[!0-9]*) echo "no PR number in the event"; exit 1;; esac
+          python3 "$HOME/review-gate/solved-org/toolbelt/review_gate.py" check "$GITHUB_REPOSITORY#$PR" --write
