@@ -1160,6 +1160,13 @@ escalated to a user remains held by that recorded participant until they decide
 or an explicit board repair changes the workflow; disabling the flag only
 prevents new implicit round-cap escalations.
 
+When an independent review advances to a final approval stage, Paperclip still
+prefers an eligible participant other than the recorded `returnAssignee`. It
+uses the `returnAssignee` for that explicit final approval only when no other
+eligible participant is configured. If that final approver requests CHANGES,
+the stage returns to the same recorded `returnAssignee`, including when the
+approver and return assignee are the same explicitly configured agent.
+
 ## Automatic DB Backups
 
 Paperclip can run automatic logical database backups on a timer. These backups cover

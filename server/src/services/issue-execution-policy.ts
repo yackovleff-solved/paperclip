@@ -842,12 +842,13 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           nextStage,
           returnAssignee: existingState?.returnAssignee ?? null,
         });
-        const participant = selectStageParticipant(nextStage, {
+        let participant = selectStageParticipant(nextStage, {
           preferred: explicitAssignee,
-          exclude: allowReturnAssigneeForFinalApproval
-            ? null
-            : existingState?.returnAssignee ?? null,
+          exclude: existingState?.returnAssignee ?? null,
         });
+        if (allowReturnAssigneeForFinalApproval && !participant) {
+          participant = existingState?.returnAssignee ?? null;
+        }
         if (!participant) {
           throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue`);
         }
