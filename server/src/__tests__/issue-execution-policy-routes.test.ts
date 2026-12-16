@@ -53,10 +53,15 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
 })));
 const mockDbSelectFrom = vi.hoisted(() => vi.fn(() => ({ where: mockDbSelectWhere })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
+const mockDbInsertValues = vi.hoisted(() => vi.fn(async () => undefined));
+const mockDbInsert = vi.hoisted(() => vi.fn(() => ({ values: mockDbInsertValues })));
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
-  transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect }) => Promise<unknown>) =>
-    callback({ select: mockDbSelect })),
+  insert: mockDbInsert,
+  transaction: vi.fn(async (callback: (tx: {
+    select: typeof mockDbSelect;
+    insert: typeof mockDbInsert;
+  }) => Promise<unknown>) => callback({ select: mockDbSelect, insert: mockDbInsert })),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
@@ -74,6 +79,12 @@ const mockRunnerGoalService = vi.hoisted(() => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/external-objects.js", () => ({
+    externalObjectService: () => ({
+      syncCommentSafely: vi.fn(async () => undefined),
+      syncIssueSafely: vi.fn(async () => undefined),
+    }),
+  }));
   vi.doMock("../services/runner-goals.js", () => ({
     runnerGoalService: () => mockRunnerGoalService,
     RunnerGoalActionError: class RunnerGoalActionError extends Error {},
@@ -202,6 +213,10 @@ describe("issue execution policy routes", () => {
     vi.clearAllMocks();
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
+    mockIssueService.addComment.mockImplementation(async (_id: string, body: string) => ({
+      id: "66666666-6666-4666-8666-666666666666",
+      body,
+    }));
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
     mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
     mockIssueService.listWakeableBlockedDependents.mockResolvedValue([]);
@@ -706,6 +721,244 @@ describe("issue execution policy routes", () => {
       }),
       expect.anything(),
     );
+  });
+
+  /** covers: AC-2 (spec: SOL-22854 §Acceptance/tests) */
+  it("AC_2 SOL-19297: preserves stages through a monitor-only policy update before round-cap CHANGES", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const returnAgentId = "44444444-4444-4444-8444-444444444444";
+    const reviewStageId = "11111111-1111-4111-8111-111111111111";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: reviewStageId,
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerAgentId }],
+        },
+      ],
+    })!;
+    let persistedIssue: Record<string, unknown> = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: reviewerAgentId,
+      assigneeUserId: null,
+      responsibleUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-19297",
+      title: "Round-cap return regression",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: reviewStageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: returnAgentId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 2,
+      },
+      monitorAttemptCount: 0,
+      monitorNextCheckAt: null,
+      monitorWakeRequestedAt: null,
+      monitorLastTriggeredAt: null,
+      monitorNotes: null,
+      monitorScheduledBy: null,
+    };
+    mockIssueService.getById.mockImplementation(async () => persistedIssue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      persistedIssue = { ...persistedIssue, ...patch, updatedAt: new Date() };
+      return persistedIssue;
+    });
+    const app = await createApp({
+      type: "agent",
+      agentId: reviewerAgentId,
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    });
+
+    const monitorUpdate = await request(app)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        executionPolicy: {
+          stages: policy.stages,
+          monitor: {
+            nextCheckAt: "2026-12-16T20:00:00.000Z",
+            scheduledBy: "assignee",
+            notes: "Re-check after the external run.",
+          },
+        },
+      });
+
+    expect(monitorUpdate.status).toBe(200);
+    expect(persistedIssue.executionPolicy).toMatchObject({
+      stages: [{ id: reviewStageId }],
+      monitor: { nextCheckAt: "2026-12-16T20:00:00.000Z" },
+    });
+
+    const changes = await request(app)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "in_progress", comment: "Round three changes requested" });
+
+    expect(changes.status).toBe(200);
+    const changesPatch = mockIssueService.update.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect(changesPatch).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: returnAgentId,
+      assigneeUserId: null,
+      executionState: {
+        status: "changes_requested",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: returnAgentId },
+        changesRequestedCount: 3,
+      },
+    });
+  });
+
+  it("SOL-22887: rejects author self-approval atomically without assigning a user", async () => {
+    const authorAgentId = "33333333-3333-4333-8333-333333333333";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          type: "approval",
+          participants: [{ type: "agent", agentId: authorAgentId }],
+        },
+      ],
+    })!;
+    mockIssueService.getById.mockResolvedValue({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_progress",
+      assigneeAgentId: authorAgentId,
+      assigneeUserId: null,
+      responsibleUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-22887",
+      title: "Explicit approval remains independent",
+      executionPolicy: policy,
+      executionState: null,
+    });
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: authorAgentId,
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    }))
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "done", comment: "Attempted author self-approval" });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe("No eligible approval participant is configured for this issue");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  /** covers: AC-4 (spec: SOL-22854 CTO final-approval resubmission handback) */
+  it("SOL-22887: completes the route cycle after final approval CHANGES and resubmission", async () => {
+    const qaAgentId = "22222222-2222-4222-8222-222222222222";
+    const ctoAgentId = "33333333-3333-4333-8333-333333333333";
+    const reviewStageId = "11111111-1111-4111-8111-111111111111";
+    const approvalStageId = "22222222-2222-4222-8222-222222222222";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: reviewStageId,
+          type: "review",
+          participants: [{ type: "agent", agentId: qaAgentId }],
+        },
+        {
+          id: approvalStageId,
+          type: "approval",
+          participants: [{ type: "agent", agentId: ctoAgentId }],
+        },
+      ],
+    })!;
+    let persistedIssue: Record<string, unknown> = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: ctoAgentId,
+      assigneeUserId: null,
+      responsibleUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-22887",
+      title: "Final acceptance resubmission",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: approvalStageId,
+        currentStageIndex: 1,
+        currentStageType: "approval",
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+        completedStageIds: [reviewStageId],
+        lastDecisionId: null,
+        lastDecisionOutcome: "approved",
+      },
+    };
+    mockIssueService.getById.mockImplementation(async () => persistedIssue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      persistedIssue = { ...persistedIssue, ...patch, updatedAt: new Date() };
+      return persistedIssue;
+    });
+
+    const ctoApp = await createApp({
+      type: "agent",
+      agentId: ctoAgentId,
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    });
+    const changes = await request(ctoApp)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "in_progress", comment: "Correct the final acceptance blocker" });
+
+    expect(changes.status).toBe(200);
+    expect(persistedIssue).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: ctoAgentId,
+      executionState: {
+        status: "changes_requested",
+        currentStageId: approvalStageId,
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+      },
+    });
+
+    const resubmission = await request(ctoApp)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "in_review", comment: "Final acceptance blocker corrected" });
+
+    expect(resubmission.status).toBe(200);
+    expect(persistedIssue).toMatchObject({
+      status: "in_review",
+      assigneeAgentId: ctoAgentId,
+      executionState: {
+        status: "pending",
+        currentStageId: approvalStageId,
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+      },
+    });
+
+    const finalApproval = await request(ctoApp)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "done", comment: "Final acceptance approved" });
+
+    expect(finalApproval.status).toBe(200);
+    expect(persistedIssue).toMatchObject({
+      status: "done",
+      assigneeAgentId: ctoAgentId,
+      executionState: {
+        status: "completed",
+        currentStageId: null,
+        currentParticipant: null,
+        completedStageIds: [reviewStageId, approvalStageId],
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+      },
+    });
   });
 
   it("allows board-authored in_review repair updates without a review path", async () => {

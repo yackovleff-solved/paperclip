@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  applyIssueExecutionPolicyTransition,
+  LEGACY_REVIEW_ROUND_ESCALATION_ENV,
+  normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
+} from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
@@ -7,6 +12,8 @@ const qaAgentId = "22222222-2222-4222-8222-222222222222";
 const ctoAgentId = "33333333-3333-4333-8333-333333333333";
 const ctoUserId = "cto-user";
 const boardUserId = "board-user";
+
+afterEach(() => vi.unstubAllEnvs());
 
 function makePolicy(
   stages: Array<{ type: "review" | "approval"; participants: Array<{ type: "agent" | "user"; agentId?: string; userId?: string }> }>,
@@ -260,7 +267,8 @@ describe("issue execution policy transitions", () => {
       });
     });
 
-    it("reviewer approves → advances to approval stage", () => {
+    /** covers: AC-3 (spec: SOL-22854 §Acceptance/tests) */
+    it("AC_3 preserves an explicitly configured user approval stage", () => {
       const reviewStageId = policy.stages[0].id;
       const result = applyIssueExecutionPolicyTransition({
         issue: {
@@ -302,6 +310,215 @@ describe("issue execution policy transitions", () => {
         outcome: "approved",
       });
     });
+
+    it("SOL-22887: advances from an independent review to an explicit final approval by the return assignee", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "approval", participants: [{ type: "agent", agentId: ctoAgentId }] },
+      ]);
+      const reviewStageId = policy.stages[0].id;
+
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Independent review passed",
+      });
+
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: ctoAgentId,
+        assigneeUserId: null,
+        executionState: {
+          status: "pending",
+          currentStageType: "approval",
+          currentParticipant: { type: "agent", agentId: ctoAgentId },
+          returnAssignee: { type: "agent", agentId: ctoAgentId },
+          completedStageIds: [reviewStageId],
+        },
+      });
+    });
+
+    it("SOL-22887: prefers an independent final approver over the return assignee", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        {
+          type: "approval",
+          participants: [
+            { type: "agent", agentId: coderAgentId },
+            { type: "agent", agentId: ctoAgentId },
+          ],
+        },
+      ]);
+      const reviewStageId = policy.stages[0].id;
+
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Independent review passed",
+      });
+
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: ctoAgentId,
+        assigneeUserId: null,
+        executionState: {
+          status: "pending",
+          currentStageType: "approval",
+          currentParticipant: { type: "agent", agentId: ctoAgentId },
+          returnAssignee: { type: "agent", agentId: coderAgentId },
+          completedStageIds: [reviewStageId],
+        },
+      });
+    });
+
+    /** covers: AC-4 (spec: SOL-22854 CTO final-approval resubmission handback) */
+    it.each(["in_review", "done"] as const)(
+      "SOL-22887: final return-assignee approval survives CHANGES and %s resubmission through completion",
+      (resubmissionStatus) => {
+        const policy = makePolicy([
+          { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+          { type: "approval", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        ]);
+        const reviewStageId = policy.stages[0].id;
+        const approvalStageId = policy.stages[1].id;
+        const initialIssue = {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        };
+
+        const reviewApproval = applyIssueExecutionPolicyTransition({
+          issue: initialIssue,
+          policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: { agentId: qaAgentId },
+          commentBody: "Independent review passed",
+        });
+        const pendingApprovalIssue = { ...initialIssue, ...reviewApproval.patch };
+        expect(pendingApprovalIssue).toMatchObject({
+          status: "in_review",
+          assigneeAgentId: ctoAgentId,
+          executionState: {
+            status: "pending",
+            currentStageId: approvalStageId,
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+          },
+        });
+
+        const changes = applyIssueExecutionPolicyTransition({
+          issue: pendingApprovalIssue,
+          policy,
+          requestedStatus: "in_progress",
+          requestedAssigneePatch: {},
+          actor: { agentId: ctoAgentId },
+          commentBody: "Correct the final acceptance blocker",
+        });
+        const changesRequestedIssue = { ...pendingApprovalIssue, ...changes.patch };
+        expect(changesRequestedIssue).toMatchObject({
+          status: "in_progress",
+          assigneeAgentId: ctoAgentId,
+          executionState: {
+            status: "changes_requested",
+            currentStageId: approvalStageId,
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+          },
+        });
+
+        const resubmission = applyIssueExecutionPolicyTransition({
+          issue: changesRequestedIssue,
+          policy,
+          requestedStatus: resubmissionStatus,
+          requestedAssigneePatch: {},
+          actor: { agentId: ctoAgentId },
+          commentBody: "Final acceptance blocker corrected",
+        });
+        const resubmittedIssue = { ...changesRequestedIssue, ...resubmission.patch };
+        expect(resubmittedIssue).toMatchObject({
+          status: "in_review",
+          assigneeAgentId: ctoAgentId,
+          executionState: {
+            status: "pending",
+            currentStageId: approvalStageId,
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+          },
+        });
+
+        const finalApproval = applyIssueExecutionPolicyTransition({
+          issue: resubmittedIssue,
+          policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: { agentId: ctoAgentId },
+          commentBody: "Final acceptance approved",
+        });
+        expect(finalApproval.patch.executionState).toMatchObject({
+          status: "completed",
+          currentStageId: null,
+          currentParticipant: null,
+          completedStageIds: [reviewStageId, approvalStageId],
+          returnAssignee: { type: "agent", agentId: ctoAgentId },
+        });
+        expect(finalApproval.decision).toMatchObject({
+          stageId: approvalStageId,
+          stageType: "approval",
+          outcome: "approved",
+        });
+      },
+    );
 
     it("lets a reviewer provide loose instructions for the next approval stage", () => {
       const reviewStageId = policy.stages[0].id;
@@ -429,7 +646,8 @@ describe("issue execution policy transitions", () => {
       });
     });
 
-    it("executor re-submits after changes → returns to same review stage", () => {
+    /** covers: AC-4 (spec: SOL-22854 §Acceptance/tests) */
+    it("AC_4 executor re-submits after round two to the same reviewer", () => {
       const result = applyIssueExecutionPolicyTransition({
         issue: {
           status: "in_progress",
@@ -1249,6 +1467,29 @@ describe("issue execution policy transitions", () => {
       expect(result.patch.assigneeAgentId).toBe(qaAgentId);
     });
 
+    it("SOL-22887: still rejects an approval-only author self-approval", () => {
+      const policy = makePolicy([
+        { type: "approval", participants: [{ type: "agent", agentId: coderAgentId }] },
+      ]);
+
+      expect(() =>
+        applyIssueExecutionPolicyTransition({
+          issue: {
+            status: "in_progress",
+            assigneeAgentId: coderAgentId,
+            assigneeUserId: null,
+            executionPolicy: policy,
+            executionState: null,
+          },
+          policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: { agentId: coderAgentId },
+          commentBody: "Attempted self-approval",
+        }),
+      ).toThrow("No eligible approval participant is configured for this issue");
+    });
+
     it("skips a self-review-only stage and completes the workflow", () => {
       const policy = makePolicy([
         {
@@ -1946,7 +2187,64 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("escalates the pending stage to the responsible human at the round cap", () => {
+  /** covers: AC-1 (spec: SOL-22854 §Acceptance/tests) */
+  it.each([
+    { stageType: "review" as const, previousRounds: 2 },
+    { stageType: "review" as const, previousRounds: 4 },
+    { stageType: "approval" as const, previousRounds: 2 },
+    { stageType: "approval" as const, previousRounds: 4 },
+  ])(
+    "AC_1 SOL-19297: returns $stageType CHANGES to the agent at and beyond the default cap ($previousRounds→next)",
+    ({ stageType, previousRounds }) => {
+      vi.stubEnv(LEGACY_REVIEW_ROUND_ESCALATION_ENV, "false");
+      const stagePolicy = makePolicy([
+        { type: stageType, participants: [{ type: "agent", agentId: qaAgentId }] },
+      ]);
+      const stageId = stagePolicy.stages[0].id;
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          responsibleUserId: boardUserId,
+          createdByUserId: boardUserId,
+          executionPolicy: stagePolicy,
+          executionState: {
+            status: "pending",
+            currentStageId: stageId,
+            currentStageIndex: 0,
+            currentStageType: stageType,
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+            changesRequestedCount: previousRounds,
+          },
+        },
+        policy: stagePolicy,
+        requestedStatus: "in_progress",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Changes still required",
+      });
+
+      expect(result.patch.status).toBe("in_progress");
+      expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+      expect(result.patch.assigneeUserId).toBeNull();
+      expect(result.patch.executionState).toMatchObject({
+        status: "changes_requested",
+        currentStageId: stageId,
+        currentParticipant: { type: "agent", agentId: qaAgentId },
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        changesRequestedCount: previousRounds + 1,
+      });
+    },
+  );
+
+  /** covers: AC-5 (spec: SOL-22854 §Acceptance/tests) */
+  it("AC_5 rollback flag restores legacy escalation to the responsible human at the round cap", () => {
+    vi.stubEnv(LEGACY_REVIEW_ROUND_ESCALATION_ENV, "true");
     const result = applyIssueExecutionPolicyTransition({
       issue: reviewPendingIssue({}, { changesRequestedCount: 2 }),
       policy,
@@ -2115,7 +2413,8 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("honors a policy maxReviewRounds override", () => {
+  it("rollback flag honors a policy maxReviewRounds override", () => {
+    vi.stubEnv(LEGACY_REVIEW_ROUND_ESCALATION_ENV, "true");
     const strictPolicy = normalizeIssueExecutionPolicy({
       stages: [{ type: "review", participants: [{ type: "agent", agentId: qaAgentId }] }],
       maxReviewRounds: 1,

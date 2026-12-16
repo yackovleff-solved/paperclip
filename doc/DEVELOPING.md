@@ -1132,6 +1132,43 @@ pnpm dev
 
 If you set `DATABASE_URL`, the server will use that instead of embedded PostgreSQL.
 
+## Execution-stage CHANGES rollback flag
+
+By default, an agent-authored CHANGES decision always returns an active review
+or approval stage to its recorded `returnAssignee`, regardless of the round
+count. Paperclip continues to increment `changesRequestedCount` for telemetry,
+but it does not infer a user participant from `responsibleUserId` or
+`createdByUserId`.
+
+The temporary server-side rollback flag is:
+
+```sh
+PAPERCLIP_LEGACY_REVIEW_ROUND_ESCALATION=true pnpm dev:server
+```
+
+For a deployed server, set
+`PAPERCLIP_LEGACY_REVIEW_ROUND_ESCALATION=true` in the server process
+environment through the normal deployment configuration and restart the
+server. The flag is read at transition time, but a restart is required so every
+server process uses the same value. When enabled, the legacy behavior assigns
+the responsible or creating user as the pending participant once
+`maxReviewRounds` (default `3`) is reached. Unset the variable or set it to
+`false`, then restart, to restore the default return-to-agent behavior.
+
+The flag does not rewrite persisted execution state. A record that was already
+escalated to a user remains held by that recorded participant until they decide
+or an explicit board repair changes the workflow; disabling the flag only
+prevents new implicit round-cap escalations.
+
+When an independent review advances to a final approval stage, Paperclip still
+prefers an eligible participant other than the recorded `returnAssignee`. It
+uses the `returnAssignee` for that explicit final approval only when no other
+eligible participant is configured. If that final approver requests CHANGES,
+the stage returns to the same recorded `returnAssignee`, including when the
+approver and return assignee are the same explicitly configured agent. That
+agent can resubmit with `in_review` or `done`; Paperclip re-pends the explicit
+final approval stage so the same agent can record the eventual approval.
+
 ## Automatic DB Backups
 
 Paperclip can run automatic logical database backups on a timer. These backups cover

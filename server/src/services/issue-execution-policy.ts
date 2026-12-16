@@ -62,11 +62,12 @@ type TransitionResult = {
 };
 
 /**
- * Consecutive agent-initiated changes-requested rounds tolerated on one stage
- * before the pending review escalates to the responsible human. Policies can
- * override via `maxReviewRounds`; human decisions always reset the counter.
+ * Default threshold retained for round-count telemetry and the temporary
+ * legacy-escalation rollback path. Normal stage routing never infers a user
+ * participant from this counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
+export const LEGACY_REVIEW_ROUND_ESCALATION_ENV = "PAPERCLIP_LEGACY_REVIEW_ROUND_ESCALATION";
 
 const COMPLETED_STATUS: IssueExecutionState["status"] = "completed";
 const PENDING_STATUS: IssueExecutionState["status"] = "pending";
@@ -448,6 +449,52 @@ function resolveMaxReviewRounds(policy: IssueExecutionPolicy | null): number {
   return typeof configured === "number" && configured > 0 ? configured : DEFAULT_MAX_REVIEW_ROUNDS;
 }
 
+function legacyReviewRoundEscalationEnabled(): boolean {
+  const configured = process.env[LEGACY_REVIEW_ROUND_ESCALATION_ENV]?.trim().toLowerCase();
+  return configured === "1" || configured === "true" || configured === "yes" || configured === "on";
+}
+
+function canUseReturnAssigneeForFinalApproval(input: {
+  policy: IssueExecutionPolicy;
+  completedStage: IssueExecutionStage;
+  completedParticipant: IssueExecutionStagePrincipal;
+  nextStage: IssueExecutionStage;
+  returnAssignee: IssueExecutionStagePrincipal | null;
+}): boolean {
+  if (
+    input.completedStage.type !== "review" ||
+    input.nextStage.type !== "approval" ||
+    !input.returnAssignee ||
+    principalsEqual(input.completedParticipant, input.returnAssignee) ||
+    !stageHasParticipant(input.nextStage, input.returnAssignee)
+  ) {
+    return false;
+  }
+
+  return input.policy.stages.at(-1)?.id === input.nextStage.id;
+}
+
+function canUseReturnAssigneeForFinalApprovalResubmission(input: {
+  policy: IssueExecutionPolicy;
+  state: IssueExecutionState | null;
+  pendingStage: IssueExecutionStage;
+  returnAssignee: IssueExecutionStagePrincipal | null;
+  actor: IssueExecutionStagePrincipal | null;
+}): boolean {
+  if (
+    input.state?.status !== CHANGES_REQUESTED_STATUS ||
+    input.pendingStage.type !== "approval" ||
+    !input.returnAssignee ||
+    !principalsEqual(input.state.currentParticipant, input.returnAssignee) ||
+    !principalsEqual(input.actor, input.returnAssignee) ||
+    !stageHasParticipant(input.pendingStage, input.returnAssignee)
+  ) {
+    return false;
+  }
+
+  return input.policy.stages.at(-1)?.id === input.pendingStage.id;
+}
+
 /**
  * The human a review stage escalates to when agents exhaust their
  * changes-requested rounds. Without one the loop keeps handing back to the
@@ -809,10 +856,20 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           };
         }
 
-        const participant = selectStageParticipant(nextStage, {
+        const allowReturnAssigneeForFinalApproval = canUseReturnAssigneeForFinalApproval({
+          policy: input.policy,
+          completedStage: activeStage,
+          completedParticipant: currentParticipant,
+          nextStage,
+          returnAssignee: existingState?.returnAssignee ?? null,
+        });
+        let participant = selectStageParticipant(nextStage, {
           preferred: explicitAssignee,
           exclude: existingState?.returnAssignee ?? null,
         });
+        if (allowReturnAssigneeForFinalApproval && !participant) {
+          participant = existingState?.returnAssignee ?? null;
+        }
         if (!participant) {
           throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue`);
         }
@@ -881,7 +938,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // unattended agent↔agent ping-pong, not to limit human review.
         const actorIsHuman = actor?.type === "user";
         const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
-        if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
+        if (
+          legacyReviewRoundEscalationEnabled() &&
+          !actorIsHuman &&
+          nextRounds >= resolveMaxReviewRounds(input.policy)
+        ) {
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (escalationUserId) {
             // Rounds exhausted: keep the stage pending but hand it to the
@@ -1008,6 +1069,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         : explicitAssignee,
     exclude: returnAssignee,
   });
+  if (
+    !participant &&
+    canUseReturnAssigneeForFinalApprovalResubmission({
+      policy: input.policy,
+      state: existingState,
+      pendingStage,
+      returnAssignee,
+      actor,
+    })
+  ) {
+    participant = returnAssignee;
+  }
   while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
     skippedStageIds.push(pendingStage.id);
     pendingStage = nextPendingStage(
