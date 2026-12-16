@@ -409,6 +409,117 @@ describe("issue execution policy transitions", () => {
       });
     });
 
+    /** covers: AC-4 (spec: SOL-22854 CTO final-approval resubmission handback) */
+    it.each(["in_review", "done"] as const)(
+      "SOL-22887: final return-assignee approval survives CHANGES and %s resubmission through completion",
+      (resubmissionStatus) => {
+        const policy = makePolicy([
+          { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+          { type: "approval", participants: [{ type: "agent", agentId: ctoAgentId }] },
+        ]);
+        const reviewStageId = policy.stages[0].id;
+        const approvalStageId = policy.stages[1].id;
+        const initialIssue = {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+          },
+        };
+
+        const reviewApproval = applyIssueExecutionPolicyTransition({
+          issue: initialIssue,
+          policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: { agentId: qaAgentId },
+          commentBody: "Independent review passed",
+        });
+        const pendingApprovalIssue = { ...initialIssue, ...reviewApproval.patch };
+        expect(pendingApprovalIssue).toMatchObject({
+          status: "in_review",
+          assigneeAgentId: ctoAgentId,
+          executionState: {
+            status: "pending",
+            currentStageId: approvalStageId,
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+          },
+        });
+
+        const changes = applyIssueExecutionPolicyTransition({
+          issue: pendingApprovalIssue,
+          policy,
+          requestedStatus: "in_progress",
+          requestedAssigneePatch: {},
+          actor: { agentId: ctoAgentId },
+          commentBody: "Correct the final acceptance blocker",
+        });
+        const changesRequestedIssue = { ...pendingApprovalIssue, ...changes.patch };
+        expect(changesRequestedIssue).toMatchObject({
+          status: "in_progress",
+          assigneeAgentId: ctoAgentId,
+          executionState: {
+            status: "changes_requested",
+            currentStageId: approvalStageId,
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+          },
+        });
+
+        const resubmission = applyIssueExecutionPolicyTransition({
+          issue: changesRequestedIssue,
+          policy,
+          requestedStatus: resubmissionStatus,
+          requestedAssigneePatch: {},
+          actor: { agentId: ctoAgentId },
+          commentBody: "Final acceptance blocker corrected",
+        });
+        const resubmittedIssue = { ...changesRequestedIssue, ...resubmission.patch };
+        expect(resubmittedIssue).toMatchObject({
+          status: "in_review",
+          assigneeAgentId: ctoAgentId,
+          executionState: {
+            status: "pending",
+            currentStageId: approvalStageId,
+            currentParticipant: { type: "agent", agentId: ctoAgentId },
+            returnAssignee: { type: "agent", agentId: ctoAgentId },
+          },
+        });
+
+        const finalApproval = applyIssueExecutionPolicyTransition({
+          issue: resubmittedIssue,
+          policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: { agentId: ctoAgentId },
+          commentBody: "Final acceptance approved",
+        });
+        expect(finalApproval.patch.executionState).toMatchObject({
+          status: "completed",
+          currentStageId: null,
+          currentParticipant: null,
+          completedStageIds: [reviewStageId, approvalStageId],
+          returnAssignee: { type: "agent", agentId: ctoAgentId },
+        });
+        expect(finalApproval.decision).toMatchObject({
+          stageId: approvalStageId,
+          stageType: "approval",
+          outcome: "approved",
+        });
+      },
+    );
+
     it("lets a reviewer provide loose instructions for the next approval stage", () => {
       const reviewStageId = policy.stages[0].id;
       const approvalInstructions = "Please decide whether this is ready to ship, with any launch caveats.";

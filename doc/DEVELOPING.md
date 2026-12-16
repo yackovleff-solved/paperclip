@@ -1165,7 +1165,9 @@ prefers an eligible participant other than the recorded `returnAssignee`. It
 uses the `returnAssignee` for that explicit final approval only when no other
 eligible participant is configured. If that final approver requests CHANGES,
 the stage returns to the same recorded `returnAssignee`, including when the
-approver and return assignee are the same explicitly configured agent.
+approver and return assignee are the same explicitly configured agent. That
+agent can resubmit with `in_review` or `done`; Paperclip re-pends the explicit
+final approval stage so the same agent can record the eventual approval.
 
 ## Automatic DB Backups
 

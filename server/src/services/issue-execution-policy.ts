@@ -474,6 +474,27 @@ function canUseReturnAssigneeForFinalApproval(input: {
   return input.policy.stages.at(-1)?.id === input.nextStage.id;
 }
 
+function canUseReturnAssigneeForFinalApprovalResubmission(input: {
+  policy: IssueExecutionPolicy;
+  state: IssueExecutionState | null;
+  pendingStage: IssueExecutionStage;
+  returnAssignee: IssueExecutionStagePrincipal | null;
+  actor: IssueExecutionStagePrincipal | null;
+}): boolean {
+  if (
+    input.state?.status !== CHANGES_REQUESTED_STATUS ||
+    input.pendingStage.type !== "approval" ||
+    !input.returnAssignee ||
+    !principalsEqual(input.state.currentParticipant, input.returnAssignee) ||
+    !principalsEqual(input.actor, input.returnAssignee) ||
+    !stageHasParticipant(input.pendingStage, input.returnAssignee)
+  ) {
+    return false;
+  }
+
+  return input.policy.stages.at(-1)?.id === input.pendingStage.id;
+}
+
 /**
  * The human a review stage escalates to when agents exhaust their
  * changes-requested rounds. Without one the loop keeps handing back to the
@@ -1048,6 +1069,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         : explicitAssignee,
     exclude: returnAssignee,
   });
+  if (
+    !participant &&
+    canUseReturnAssigneeForFinalApprovalResubmission({
+      policy: input.policy,
+      state: existingState,
+      pendingStage,
+      returnAssignee,
+      actor,
+    })
+  ) {
+    participant = returnAssignee;
+  }
   while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
     skippedStageIds.push(pendingStage.id);
     pendingStage = nextPendingStage(

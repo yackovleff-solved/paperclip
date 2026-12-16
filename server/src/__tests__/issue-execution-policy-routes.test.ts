@@ -856,6 +856,111 @@ describe("issue execution policy routes", () => {
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
+  /** covers: AC-4 (spec: SOL-22854 CTO final-approval resubmission handback) */
+  it("SOL-22887: completes the route cycle after final approval CHANGES and resubmission", async () => {
+    const qaAgentId = "22222222-2222-4222-8222-222222222222";
+    const ctoAgentId = "33333333-3333-4333-8333-333333333333";
+    const reviewStageId = "11111111-1111-4111-8111-111111111111";
+    const approvalStageId = "22222222-2222-4222-8222-222222222222";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: reviewStageId,
+          type: "review",
+          participants: [{ type: "agent", agentId: qaAgentId }],
+        },
+        {
+          id: approvalStageId,
+          type: "approval",
+          participants: [{ type: "agent", agentId: ctoAgentId }],
+        },
+      ],
+    })!;
+    let persistedIssue: Record<string, unknown> = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: ctoAgentId,
+      assigneeUserId: null,
+      responsibleUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-22887",
+      title: "Final acceptance resubmission",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: approvalStageId,
+        currentStageIndex: 1,
+        currentStageType: "approval",
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+        completedStageIds: [reviewStageId],
+        lastDecisionId: null,
+        lastDecisionOutcome: "approved",
+      },
+    };
+    mockIssueService.getById.mockImplementation(async () => persistedIssue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      persistedIssue = { ...persistedIssue, ...patch, updatedAt: new Date() };
+      return persistedIssue;
+    });
+
+    const ctoApp = await createApp({
+      type: "agent",
+      agentId: ctoAgentId,
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    });
+    const changes = await request(ctoApp)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "in_progress", comment: "Correct the final acceptance blocker" });
+
+    expect(changes.status).toBe(200);
+    expect(persistedIssue).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: ctoAgentId,
+      executionState: {
+        status: "changes_requested",
+        currentStageId: approvalStageId,
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+      },
+    });
+
+    const resubmission = await request(ctoApp)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "in_review", comment: "Final acceptance blocker corrected" });
+
+    expect(resubmission.status).toBe(200);
+    expect(persistedIssue).toMatchObject({
+      status: "in_review",
+      assigneeAgentId: ctoAgentId,
+      executionState: {
+        status: "pending",
+        currentStageId: approvalStageId,
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+      },
+    });
+
+    const finalApproval = await request(ctoApp)
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ status: "done", comment: "Final acceptance approved" });
+
+    expect(finalApproval.status).toBe(200);
+    expect(persistedIssue).toMatchObject({
+      status: "done",
+      assigneeAgentId: ctoAgentId,
+      executionState: {
+        status: "completed",
+        currentStageId: null,
+        currentParticipant: null,
+        completedStageIds: [reviewStageId, approvalStageId],
+        returnAssignee: { type: "agent", agentId: ctoAgentId },
+      },
+    });
+  });
+
   it("allows board-authored in_review repair updates without a review path", async () => {
     const issue = {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
