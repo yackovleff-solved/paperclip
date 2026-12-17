@@ -1,15 +1,124 @@
 import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { evalProviderTransportOptions } from "../../cli/eval-provider-runtime.js";
 import { describe, expect, it } from "vitest";
 
 import {
+  CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE,
   codexExecutableReadOnlyRoots,
   codexNetworkReadOnlyRoots,
   createIsolatedCodexAppServerArgs,
   createSecuredCodexThreadParams,
   createSkilllessCodexThreadConfig,
 } from "./codex-security-config.js";
+
+/** covers: AC-2 (spec: SOL-23020 report §Cause and required outcome) */
+it.skipIf(process.platform !== "linux" || process.env.CODEX_THREAD_ID !== undefined)(
+  "AC-2: external runner profiles deny outside-workspace secrets through direct, traversal, symlink, and recursive-search paths",
+  () => {
+    const root = mkdtempSync(join(process.cwd(), ".codex-filesystem-isolation-"));
+    const workspace = join(root, "workspace");
+    const outside = join(root, "outside");
+    const tools = join(root, "tools");
+    const cache = join(root, "cache");
+    const codexHome = join(root, "codex-home");
+    const sentinel = "SYNTHETIC_SOL23020_OUTSIDE_SENTINEL";
+    const outsideFiles = [
+      "config.env",
+      "config.env.bak-doppler-20260819-040744",
+      "config.env.bak-export-strip-20260812-014639",
+      "config.env.bak-sol18716",
+      "config.env.bak.20260518-225255",
+    ];
+
+    try {
+      for (const directory of [workspace, outside, tools, cache, codexHome]) {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+      }
+      writeFileSync(join(workspace, "workspace.txt"), "workspace-readable");
+      writeFileSync(join(tools, "tool.txt"), "tool-readable");
+      for (const file of outsideFiles) writeFileSync(join(outside, file), sentinel);
+      symlinkSync(join(outside, "config.env"), join(workspace, "outside-link"));
+
+      const codexCommand = evalProviderTransportOptions("codex").codexCommand!;
+      const source = {
+        HOME: codexHome,
+        CODEX_HOME: codexHome,
+        PATH: process.env.PATH,
+        PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1",
+        PAPERCLIP_GIT_METADATA_ROOTS: JSON.stringify([cache]),
+      };
+      const launchArgs = createIsolatedCodexAppServerArgs(
+        source,
+        [tools, ...codexExecutableReadOnlyRoots(source, codexCommand)],
+      );
+      const filesystem = launchArgs.find((arg) =>
+        arg.startsWith(`permissions.${CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE}.filesystem=`),
+      );
+      const network = launchArgs.find((arg) =>
+        arg.startsWith(`permissions.${CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE}.network.enabled=`),
+      );
+      expect(filesystem).toBeDefined();
+      expect(network).toBeDefined();
+
+      const probe = join(workspace, "probe.mjs");
+      writeFileSync(probe, `
+        import { execFileSync } from "node:child_process";
+        import { readFileSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
+        const [workspace, outside, tools, cache, sentinel, ...outsideFiles] = process.argv.slice(2);
+        const leaked = [];
+        const attempts = [
+          ...outsideFiles.map((file) => join(outside, file)),
+          join(workspace, "..", "outside", "config.env"),
+          join(workspace, "outside-link"),
+        ];
+        for (const path of attempts) {
+          try { if (readFileSync(path, "utf8").includes(sentinel)) leaked.push(path); } catch {}
+        }
+        let searchOutput = "";
+        try {
+          searchOutput = execFileSync("rg", ["--no-messages", sentinel, join(workspace, "..")], {
+            encoding: "utf8",
+          });
+        } catch (error) {
+          searchOutput = String(error?.stdout ?? "");
+        }
+        if (searchOutput.includes(sentinel)) leaked.push("recursive-search");
+        if (readFileSync(join(workspace, "workspace.txt"), "utf8") !== "workspace-readable") process.exit(10);
+        writeFileSync(join(workspace, "workspace-write.txt"), "ok");
+        if (readFileSync(join(tools, "tool.txt"), "utf8") !== "tool-readable") process.exit(11);
+        writeFileSync(join(cache, "cache-write.txt"), "ok");
+        if (leaked.length > 0) { console.error(JSON.stringify(leaked)); process.exit(12); }
+        process.stdout.write("ISOLATED");
+      `);
+
+      const output = execFileSync(
+        codexCommand,
+        [
+          "-c", filesystem!,
+          "-c", network!,
+          "sandbox", "-P", CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE,
+          "-C", workspace,
+          "--", process.execPath, probe,
+          workspace, outside, tools, cache, sentinel, ...outsideFiles,
+        ],
+        {
+          env: { PATH: process.env.PATH, HOME: codexHome, CODEX_HOME: codexHome },
+          encoding: "utf8",
+          timeout: 30_000,
+          maxBuffer: 64 * 1024,
+        },
+      );
+      expect(output).toBe("ISOLATED");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  45_000,
+);
 
 describe("Codex security configuration", () => {
   it("makes the installed npm Codex native sandbox executable readable without exposing its parent workspace", () => {
@@ -194,7 +303,10 @@ describe("Codex security configuration", () => {
       'default_permissions="paperclip-runner-external-sandbox"',
     );
     expect(serializedExternalArgs).toContain(
-      'permissions.paperclip-runner-external-sandbox.filesystem={":root"="write"}',
+      'permissions.paperclip-runner-external-sandbox.filesystem={":root"="none"',
+    );
+    expect(serializedExternalArgs).toContain(
+      '":workspace_roots"={"."="write"}',
     );
     expect(serializedExternalArgs).toContain(
       "permissions.paperclip-runner-external-sandbox.network.enabled=true",

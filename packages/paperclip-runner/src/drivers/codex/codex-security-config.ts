@@ -230,7 +230,12 @@ export function createIsolatedCodexAppServerArgs(
     ...(externalRunnerSandbox
       ? [
           "-c",
-          `permissions.${CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE}.filesystem={":root"="write"}`,
+          // The outer runner sandbox is an additional boundary, not authority
+          // to expose the host filesystem. Keep the Codex tool profile scoped
+          // to the same explicit workspace and runtime roots. This also fails
+          // closed when an outer sandbox controls writes but leaves host reads
+          // visible to a same-UID process.
+          `permissions.${CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE}.filesystem={${filesystemRules}}`,
           "-c",
           `permissions.${CODEX_EXTERNAL_SANDBOX_PERMISSION_PROFILE}.network.enabled=${networkAccess}`,
         ]
