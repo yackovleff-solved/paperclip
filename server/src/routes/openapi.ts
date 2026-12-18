@@ -3,6 +3,10 @@ import {
   experimentalApiPaths,
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
+import {
+  providerAdmissionLaneKeySchema,
+  putProviderAdmissionLaneSchema,
+} from "./provider-admission.js";
 import { Router } from "express";
 import { z } from "zod";
 import {
@@ -5901,6 +5905,33 @@ registry.registerPath({
     400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/provider-admission/lanes",
+  tags: ["instance"],
+  summary: "List durable provider-admission lanes and explicit agent bindings",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/instance/provider-admission/lanes/{laneKey}",
+  tags: ["instance"],
+  summary: "Install a trusted provider window and atomic launch-admission policy",
+  request: {
+    params: z.object({ laneKey: providerAdmissionLaneKeySchema }),
+    body: jsonBody(putProviderAdmissionLaneSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
   },
 });
 

@@ -24,6 +24,7 @@ import {
   waitForAdapterStop,
 } from "./adapter-execution-control.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
+import { providerAdmissionService } from "./provider-admission.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
@@ -8057,8 +8058,20 @@ export async function buildPaperclipWakePayload(input: {
     : payload;
 }
 
-function runTaskKey(run: typeof heartbeatRuns.$inferSelect) {
-  return deriveTaskKey(
+function wakeCoalescingScopeKey(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+  payload: Record<string, unknown> | null | undefined,
+) {
+  const taskKey = deriveTaskKey(contextSnapshot, payload);
+  if (!taskKey) return null;
+  const stageId = readNonEmptyString(
+    parseObject(contextSnapshot?.executionStage).stageId,
+  );
+  return stageId ? `${taskKey}:stage:${stageId}` : `${taskKey}:issue`;
+}
+
+function runCoalescingScopeKey(run: typeof heartbeatRuns.$inferSelect) {
+  return wakeCoalescingScopeKey(
     run.contextSnapshot as Record<string, unknown> | null,
     null,
   );
@@ -9316,6 +9329,7 @@ export function heartbeatService(
     cancelWorkForScope: cancelBudgetScopeWork,
   };
   const budgets = budgetService(db, budgetHooks);
+  const providerAdmission = providerAdmissionService(db);
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
@@ -12576,6 +12590,14 @@ export function heartbeatService(
       });
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      if (
+        isHeartbeatRunTerminalStatus(updated.status) &&
+        previousStatus?.status !== updated.status
+      )
+        await providerAdmission.completeRun(
+          updated.id,
+          updated.finishedAt ?? new Date(),
+        );
     }
 
     return updated;
@@ -12669,6 +12691,14 @@ export function heartbeatService(
       });
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      if (
+        isHeartbeatRunTerminalStatus(updated.status) &&
+        previousStatus?.status !== updated.status
+      )
+        await providerAdmission.completeRun(
+          updated.id,
+          updated.finishedAt ?? new Date(),
+        );
       return { run: updated, updated: true as const };
     }
 
@@ -17086,6 +17116,46 @@ export function heartbeatService(
     }
 
     const claimedAt = new Date();
+    const providerAdmissionDecision = await providerAdmission.admitRun(
+      run,
+      claimedAt,
+    );
+    if (providerAdmissionDecision.outcome === "deferred") {
+      await db.transaction(async (transaction) => {
+        const tx = transaction as unknown as Db;
+        // Coalescing can append material inputs while admission evaluates the
+        // lane snapshot. Lock and re-read the run before stamping the wait so a
+        // stale claim snapshot cannot overwrite those ordered input IDs.
+        const current = await tx
+          .select({
+            status: heartbeatRuns.status,
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+          })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, run.id))
+          .for("update")
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (current?.status !== "queued") return;
+        await tx
+          .update(heartbeatRuns)
+          .set({
+            contextSnapshot: {
+              ...parseObject(current.contextSnapshot),
+              providerAdmissionWait: {
+                laneKey: providerAdmissionDecision.laneKey,
+                reason: providerAdmissionDecision.reason,
+                retryAt: providerAdmissionDecision.retryAt?.toISOString() ?? null,
+              },
+            },
+            updatedAt: claimedAt,
+          })
+          .where(
+            and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")),
+          );
+      });
+      return null;
+    }
     const responsibleUserId = await resolveResponsibleUserIdForRun({
       run,
       contextSnapshot: context,
@@ -17445,7 +17515,22 @@ export function heartbeatService(
             .returning()
             .then((rows) => rows[0] ?? null),
         );
-    if (!claimed) return null;
+    if (!claimed) {
+      // Admission is reserved immediately before the queued-row claim. If a
+      // chat-control/discard race wins and leaves this run queued, return the
+      // unused reservation so it cannot consume headroom across retries. Do
+      // not release when another claimant already moved the run to running.
+      const current = await db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run.id))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (current?.status === "queued") {
+        await providerAdmission.releaseRun(run.id, new Date());
+      }
+      return null;
+    }
 
     publishLiveEvent({
       companyId: claimed.companyId,
@@ -17575,6 +17660,7 @@ export function heartbeatService(
           );
       }
     });
+    await providerAdmission.releaseRun(runId, now);
   }
 
   async function cancelQueuedRunForBlockedDependencies(
@@ -27482,20 +27568,24 @@ export function heartbeatService(
       )
       .orderBy(desc(heartbeatRuns.createdAt));
 
+    const wakeScopeKey = wakeCoalescingScopeKey(
+      enrichedContextSnapshot,
+      payload,
+    );
     const sameScopeQueuedRun = activeRuns.find(
       (candidate) =>
         candidate.status === "queued" &&
-        isSameTaskScope(runTaskKey(candidate), taskKey),
+        isSameTaskScope(runCoalescingScopeKey(candidate), wakeScopeKey),
     );
     const sameScopeScheduledRetryRun = activeRuns.find(
       (candidate) =>
         candidate.status === "scheduled_retry" &&
-        isSameTaskScope(runTaskKey(candidate), taskKey),
+        isSameTaskScope(runCoalescingScopeKey(candidate), wakeScopeKey),
     );
     const sameScopeRunningRun = activeRuns.find(
       (candidate) =>
         candidate.status === "running" &&
-        isSameTaskScope(runTaskKey(candidate), taskKey),
+        isSameTaskScope(runCoalescingScopeKey(candidate), wakeScopeKey),
     );
     const shouldQueueFollowupForRunningWake =
       Boolean(sameScopeRunningRun) &&
@@ -27520,41 +27610,59 @@ export function heartbeatService(
     );
 
     if (coalescedTargetRun) {
-      const mergedContextSnapshot = mergeCoalescedContextSnapshot(
-        coalescedTargetRun.contextSnapshot,
-        enrichedContextSnapshot,
-        {
-          preserveExistingInteractionContinuation:
-            coalescedTargetRun.status === "queued" ||
-            coalescedTargetRun.status === "scheduled_retry",
-        },
-      );
-      const mergedRun = await db
-        .update(heartbeatRuns)
-        .set({
-          contextSnapshot: mergedContextSnapshot,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
-        .returning()
-        .then((rows) => rows[0] ?? coalescedTargetRun);
-
-      await db.insert(agentWakeupRequests).values({
-        ...durableReceiptFields,
-        companyId: agent.companyId,
-        agentId,
-        source,
-        triggerDetail,
-        reason,
-        payload,
-        status: "coalesced",
-        coalescedCount: 1,
-        requestedByActorType: opts.requestedByActorType ?? null,
-        requestedByActorId: opts.requestedByActorId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-        runId: mergedRun.id,
-        finishedAt: new Date(),
+      const mergedRun = await db.transaction(async (transaction) => {
+        const tx = transaction as unknown as Db;
+        const locked = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
+          .for("update")
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (
+          !locked ||
+          !EXECUTION_PATH_HEARTBEAT_RUN_STATUSES.includes(
+            locked.status as (typeof EXECUTION_PATH_HEARTBEAT_RUN_STATUSES)[number],
+          ) ||
+          !isSameTaskScope(runCoalescingScopeKey(locked), wakeScopeKey)
+        ) return null;
+        const mergedContextSnapshot = mergeCoalescedContextSnapshot(
+          locked.contextSnapshot,
+          enrichedContextSnapshot,
+          {
+            preserveExistingInteractionContinuation:
+              locked.status === "queued" || locked.status === "scheduled_retry",
+          },
+        );
+        const updated = await tx
+          .update(heartbeatRuns)
+          .set({ contextSnapshot: mergedContextSnapshot, updatedAt: new Date() })
+          .where(eq(heartbeatRuns.id, locked.id))
+          .returning()
+          .then((rows) => rows[0] ?? locked);
+        await tx.insert(agentWakeupRequests).values({
+          ...durableReceiptFields,
+          companyId: agent.companyId,
+          agentId,
+          source,
+          triggerDetail,
+          reason,
+          payload,
+          status: "coalesced",
+          coalescedCount: 1,
+          requestedByActorType: opts.requestedByActorType ?? null,
+          requestedByActorId: opts.requestedByActorId ?? null,
+          idempotencyKey: opts.idempotencyKey ?? null,
+          runId: updated.id,
+          finishedAt: new Date(),
+        });
+        return updated;
       });
+      if (!mergedRun)
+        return enqueueWakeup(agentId, {
+          ...opts,
+          allowRunCoalescing: false,
+        });
       return mergedRun;
     }
 
@@ -27562,6 +27670,60 @@ export function heartbeatService(
       await tx.execute(
         sql`select id from agents where id = ${agentId} and company_id = ${agent.companyId} for update`,
       );
+
+      // The optimistic read above avoids taking the agent lock for the common
+      // coalescing path. Recheck after acquiring it so two material comments
+      // that arrive together cannot both observe an empty queue and create
+      // separate runs. The row lock also makes the context merge lossless.
+      if (opts.allowRunCoalescing !== false && !opts.manualUserWake) {
+        const currentCandidates = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.agentId, agentId),
+              inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+            ),
+          )
+          .orderBy(desc(heartbeatRuns.createdAt))
+          .for("update");
+        const currentTarget = currentCandidates.find((candidate) =>
+          isSameTaskScope(runCoalescingScopeKey(candidate), wakeScopeKey),
+        );
+        if (currentTarget) {
+          const mergedContextSnapshot = mergeCoalescedContextSnapshot(
+            currentTarget.contextSnapshot,
+            enrichedContextSnapshot,
+            { preserveExistingInteractionContinuation: true },
+          );
+          const updated = await tx
+            .update(heartbeatRuns)
+            .set({
+              contextSnapshot: mergedContextSnapshot,
+              updatedAt: new Date(),
+            })
+            .where(eq(heartbeatRuns.id, currentTarget.id))
+            .returning()
+            .then((rows) => rows[0] ?? currentTarget);
+          await tx.insert(agentWakeupRequests).values({
+            ...durableReceiptFields,
+            companyId: agent.companyId,
+            agentId,
+            source,
+            triggerDetail,
+            reason,
+            payload,
+            status: "coalesced",
+            coalescedCount: 1,
+            requestedByActorType: opts.requestedByActorType ?? null,
+            requestedByActorId: opts.requestedByActorId ?? null,
+            idempotencyKey: opts.idempotencyKey ?? null,
+            runId: updated.id,
+            finishedAt: new Date(),
+          });
+          return { kind: "coalesced" as const, run: updated };
+        }
+      }
 
       const dailyCapBlock = await getHeartbeatDailyCapBlock(
         agent,
@@ -27652,6 +27814,10 @@ export function heartbeatService(
     });
 
     if (queueOutcome.kind === "skipped") return null;
+    if (queueOutcome.kind === "coalesced") {
+      await startNextQueuedRunForAgent(agent.id);
+      return queueOutcome.run;
+    }
     const newRun = queueOutcome.run;
 
     publishLiveEvent({
@@ -29003,6 +29169,11 @@ export function heartbeatService(
 
       const issueMonitors = await tickDueIssueMonitors(now);
 
+      const dueAdmissionAgents = await providerAdmission.listDueAgentIds(now);
+      for (const { agentId } of dueAdmissionAgents) {
+        await startNextQueuedRunForAgent(agentId);
+      }
+
       return {
         checked: checked + issueMonitors.checked,
         enqueued: enqueued + issueMonitors.triggered,
@@ -29025,6 +29196,14 @@ export function heartbeatService(
       cancelInvocationsForAgentsInternal(agentIds, reason),
 
     cancelBudgetScopeWork,
+
+    dispatchQueuedRunsForAgents: async (agentIds: string[]) => {
+      const results = [];
+      for (const agentId of new Set(agentIds)) {
+        results.push(...(await startNextQueuedRunForAgent(agentId)));
+      }
+      return results;
+    },
 
     getRunIssueSummary: async (runId: string) => {
       const [run] = await db
